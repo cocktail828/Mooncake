@@ -62,26 +62,23 @@ struct SegmentMountOp {
     bool is_memory_segment{false};
     std::string file_path;
 
+    struct_pack::compatible<UUID, 1> segment_id;
+    struct_pack::compatible<uint64_t, 1> base;
+    struct_pack::compatible<UUID, 1> owner_client_id;
+
     YLT_REFL(SegmentMountOp, segment_name, transport_endpoint, capacity,
-             is_memory_segment, file_path);
+             is_memory_segment, file_path, segment_id, base, owner_client_id);
 };
 
 struct SegmentUnmountOp {
     std::string transport_endpoint;
 
-    YLT_REFL(SegmentUnmountOp, transport_endpoint);
+    struct_pack::compatible<UUID, 1> segment_id;
+
+    YLT_REFL(SegmentUnmountOp, transport_endpoint, segment_id);
 };
 
-struct SegmentUpdateOp {
-    std::string segment_name;
-    std::string transport_endpoint;
-    uint64_t capacity{0};
-    bool is_memory_segment{false};
-    std::string file_path;
-
-    YLT_REFL(SegmentUpdateOp, segment_name, transport_endpoint, capacity,
-             is_memory_segment, file_path);
-};
+using SegmentUpdateOp = SegmentMountOp;
 
 struct OpLogEntry {
     uint64_t sequence_id{0};

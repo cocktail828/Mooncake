@@ -1198,8 +1198,7 @@ class MasterService {
     tl::expected<void, ErrorCode> PublishRestoredObjects(
         std::vector<PreparedObject>& objects,
         std::vector<std::pair<TenantId, route::ObjectRef>>& installed,
-        const std::unordered_map<std::string, OrphanedSegment*>&
-            orphan_by_alias);
+        const OrphansByAlias& orphan_by_alias);
 
     // Shared lookup path for ExistKey/ProbeKey (and their batch variants).
     // When grant_lease is false, the check acquires no read lease and is a

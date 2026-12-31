@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <map>
 #include <optional>
 #include <shared_mutex>
 #include <string>
@@ -55,6 +56,16 @@ struct StandbyObjectMetadata {
     bool HasReplicas() const { return !replicas.empty(); }
 };
 
+struct StandbyRegion {
+    UUID segment_id;
+    uint64_t base;
+    uint64_t size;
+    UUID owner_client_id;
+
+    bool operator==(const StandbyRegion&) const = default;
+    YLT_REFL(StandbyRegion, segment_id, base, size, owner_client_id);
+};
+
 /**
  * Segment info stored in standby's segment registry.
  * Used for recovering segment view after promotion.
@@ -66,8 +77,11 @@ struct StandbySegmentInfo {
     bool is_memory_segment{false};
     std::string file_path;  // empty for memory segments
 
+    // Absent on historical endpoint-only baselines.
+    struct_pack::compatible<std::vector<StandbyRegion>, 6> members;
+
     YLT_REFL(StandbySegmentInfo, segment_name, transport_endpoint, capacity,
-             is_memory_segment, file_path);
+             is_memory_segment, file_path, members);
 };
 
 /**
@@ -140,6 +154,8 @@ struct MetadataPayload {
     }
 };
 
+bool ValidateStandbySegments(const std::vector<StandbySegmentInfo>& segments);
+
 /**
  * Thread-safe registry of segments known to standby.
  * Maintained by applying SEGMENT_MOUNT/UNMOUNT/UPDATE OpLog events.
@@ -150,9 +166,11 @@ class StandbySegmentRegistry {
     StandbySegmentRegistry() = default;
 
     // Segment lifecycle events
-    void OnSegmentMount(const StandbySegmentInfo& info);
-    void OnSegmentUnmount(const std::string& transport_endpoint);
-    void OnSegmentUpdate(const StandbySegmentInfo& info);
+    bool OnSegmentMount(const StandbySegmentInfo& info);
+    bool OnSegmentUnmount(const std::string& transport_endpoint,
+                          std::optional<UUID> segment_id = std::nullopt);
+    bool OnSegmentUpdate(const StandbySegmentInfo& info);
+    bool Load(const std::vector<StandbySegmentInfo>& segments);
 
     // Queries
     bool HasSegment(const std::string& transport_endpoint) const;
@@ -162,7 +180,9 @@ class StandbySegmentRegistry {
     void Clear();
 
    private:
+    // Both indexes are updated together under mutex_.
     mutable std::shared_mutex mutex_;
+    std::map<UUID, std::string> endpoint_by_id_;
     std::unordered_map<std::string, StandbySegmentInfo> segments_by_endpoint_;
 };
 

@@ -1399,6 +1399,25 @@ std::string MakeSegmentMountPayload(const std::string& segment_name,
     return std::string(result.begin(), result.end());
 }
 
+struct HistoricalSegmentUpdateOp {
+    std::string segment_name;
+    std::string transport_endpoint;
+    uint64_t capacity{0};
+    bool is_memory_segment{false};
+    std::string file_path;
+    YLT_REFL(HistoricalSegmentUpdateOp, segment_name, transport_endpoint,
+             capacity, is_memory_segment, file_path);
+};
+
+std::string MakeHistoricalSegmentUpdatePayload(
+    const std::string& segment_name, const std::string& transport_endpoint,
+    uint64_t capacity, bool is_memory, const std::string& file_path = "") {
+    HistoricalSegmentUpdateOp op{segment_name, transport_endpoint, capacity,
+                                 is_memory, file_path};
+    auto result = struct_pack::serialize(op);
+    return std::string(result.begin(), result.end());
+}
+
 std::string MakeSegmentUnmountPayload(const std::string& transport_endpoint) {
     SegmentUnmountOp op;
     op.transport_endpoint = transport_endpoint;
@@ -1419,6 +1438,146 @@ std::string MakeSegmentUpdatePayload(const std::string& segment_name,
     op.file_path = file_path;
     auto result = struct_pack::serialize(op);
     return std::string(result.begin(), result.end());
+}
+
+// Captured from upstream 1675ca8c with its release struct_pack encoder.
+TEST_F(OpLogApplierTest, HistoricalRegionBytesAndMixedReplay) {
+    const uint8_t mount[] = {0x44, 0x04, 0x47, 0x7b, 0x01, 0x73, 0x01, 0x65, 0,
+                             4,    0,    0,    0,    0,    0,    0,    1,    0};
+    const uint8_t unmount[] = {0x6a, 0x5b, 0x78, 0x3c, 1, 0x65};
+    auto bytes = [](const auto& raw) {
+        return std::string(std::begin(raw), std::end(raw));
+    };
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(
+        MakeEntry(1, OpType::SEGMENT_MOUNT, "e", bytes(mount))));
+    const auto& registry = applier_->GetSegmentRegistry();
+    auto old = registry.GetSegment("e");
+    ASSERT_TRUE(old);
+    EXPECT_FALSE(old->members);
+    EXPECT_EQ(1024u, old->capacity);
+    SegmentMountOp identified{"s", "e",        256,    true,
+                              "",  UUID{1, 2}, 0x1000, UUID{3, 4}};
+    const auto encoded = struct_pack::serialize<std::string>(identified);
+    EXPECT_FALSE(applier_->ApplyOpLogEntry(
+        MakeEntry(2, OpType::SEGMENT_MOUNT, "e", encoded)));
+    ASSERT_EQ(2u, applier_->GetExpectedSequenceId());
+    EXPECT_EQ(old->capacity, registry.GetSegment("e")->capacity);
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(
+        MakeEntry(2, OpType::SEGMENT_UNMOUNT, "e", bytes(unmount))));
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(
+        MakeEntry(3, OpType::SEGMENT_MOUNT, "e", encoded)));
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(
+        MakeEntry(4, OpType::SEGMENT_UNMOUNT, "e", bytes(unmount))));
+    EXPECT_FALSE(registry.GetSegment("e"));
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(
+        MakeEntry(5, OpType::SEGMENT_MOUNT, "e", bytes(mount))));
+    auto remounted = registry.GetSegment("e");
+    ASSERT_TRUE(remounted);
+    EXPECT_FALSE(remounted->members);
+}
+
+TEST_F(OpLogApplierTest, RegionUpdateRetriesAndConflictsAreAtomic) {
+    SegmentMountOp first{"shared", "ep",       1024, true,
+                         "",       UUID{1, 2}, 4096, UUID{3, 4}};
+    auto apply = [&](OpType type, const auto& op) {
+        return applier_->ApplyOpLogEntry(
+            MakeEntry(applier_->GetExpectedSequenceId(), type, "ep",
+                      struct_pack::serialize<std::string>(op)));
+    };
+    ASSERT_TRUE(apply(OpType::SEGMENT_MOUNT, first));
+    auto second = first;
+    second.segment_id = UUID{1, 3};
+    second.base = 5120;
+    second.capacity = 512;
+    ASSERT_TRUE(apply(OpType::SEGMENT_UPDATE, second));
+    ASSERT_TRUE(apply(OpType::SEGMENT_UPDATE, second));
+    auto cursor = applier_->GetExpectedSequenceId();
+    for (int fault = 0; fault < 7; ++fault) {
+        auto bad = second;
+        switch (fault) {
+            case 0:
+                bad.owner_client_id = UUID{5, 6};
+                break;
+            case 1:
+                bad.capacity++;
+                break;
+            case 2:
+                bad.base = 2048;
+                break;
+            case 3:
+                bad.transport_endpoint = "other";
+                break;
+            case 4:
+                bad.segment_id = UUID{4, 4};
+                bad.base = 5119;
+                break;
+            case 5:
+                bad.segment_id = UUID{4, 4};
+                bad.base = UINT64_MAX;
+                break;
+            case 6:
+                bad.base.reset();
+                break;
+        }
+        SCOPED_TRACE(fault);
+        EXPECT_FALSE(apply(OpType::SEGMENT_UPDATE, bad));
+        EXPECT_EQ(cursor, applier_->GetExpectedSequenceId());
+    }
+    const auto& registry = applier_->GetSegmentRegistry();
+    ASSERT_TRUE(registry.GetSegment("ep"));
+    EXPECT_EQ(1536u, registry.GetSegment("ep")->capacity);
+    SegmentUnmountOp remove{"ep", second.segment_id};
+    ASSERT_TRUE(apply(OpType::SEGMENT_UNMOUNT, remove));
+    ASSERT_TRUE(apply(OpType::SEGMENT_UNMOUNT, remove));
+    ASSERT_TRUE(registry.GetSegment("ep"));
+    EXPECT_EQ(1024u, registry.GetSegment("ep")->capacity);
+    remove.segment_id = first.segment_id;
+    ASSERT_TRUE(apply(OpType::SEGMENT_UNMOUNT, remove));
+    EXPECT_FALSE(registry.GetSegment("ep"));
+}
+
+TEST_F(OpLogApplierTest, LegacyUnmountRemovesIdentifiedEndpoint) {
+    SegmentMountOp first{"shared", "ep",       1024, true,
+                         "",       UUID{1, 2}, 4096, UUID{3, 4}};
+    SegmentMountOp second{"shared", "ep",       512,  true,
+                          "",       UUID{1, 3}, 5120, UUID{3, 4}};
+    auto apply = [&](uint64_t seq, OpType type, const auto& op) {
+        return applier_->ApplyOpLogEntry(MakeEntry(
+            seq, type, "ep", struct_pack::serialize<std::string>(op)));
+    };
+    ASSERT_TRUE(apply(1, OpType::SEGMENT_MOUNT, first));
+    ASSERT_TRUE(apply(2, OpType::SEGMENT_MOUNT, second));
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(MakeEntry(
+        3, OpType::SEGMENT_UNMOUNT, "ep", MakeSegmentUnmountPayload("ep"))));
+    EXPECT_FALSE(applier_->GetSegmentRegistry().GetSegment("ep"));
+}
+
+TEST_F(OpLogApplierTest, LegacyUpdatePreservesIdentifiedMembers) {
+    SegmentMountOp identified{"shared", "ep",       1024, true,
+                              "",       UUID{1, 2}, 4096, UUID{3, 4}};
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(
+        MakeEntry(1, OpType::SEGMENT_MOUNT, "ep",
+                  struct_pack::serialize<std::string>(identified))));
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(MakeEntry(
+        2, OpType::SEGMENT_UPDATE, "ep",
+        MakeHistoricalSegmentUpdatePayload("shared", "ep", 999, true))));
+    auto info = applier_->GetSegmentRegistry().GetSegment("ep");
+    ASSERT_TRUE(info);
+    ASSERT_TRUE(info->members);
+    ASSERT_EQ(1u, info->members->size());
+    const UUID expected_id{1, 2};
+    EXPECT_EQ(expected_id, info->members->front().segment_id);
+    EXPECT_EQ(1024u, info->capacity);
+    EXPECT_FALSE(applier_->ApplyOpLogEntry(
+        MakeEntry(3, OpType::SEGMENT_UPDATE, "ep",
+                  MakeSegmentUpdatePayload("different", "ep", 2048, false,
+                                           "/tmp/changed"))));
+    EXPECT_EQ(3u, applier_->GetExpectedSequenceId());
+    info = applier_->GetSegmentRegistry().GetSegment("ep");
+    ASSERT_TRUE(info);
+    EXPECT_EQ("shared", info->segment_name);
+    EXPECT_TRUE(info->is_memory_segment);
+    ASSERT_TRUE(info->members);
 }
 
 TEST_F(OpLogApplierTest, TestApplySegmentMount) {

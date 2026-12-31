@@ -684,6 +684,42 @@ TEST_F(HotStandbyServiceTest, TestWarmStart_WithLocalState) {
     EXPECT_EQ(1, metrics.get_oplog_applied_sequence_id());
 }
 
+TEST_F(HotStandbyServiceTest, WarmRestartKeepsMembersWithAppliedCursor) {
+    auto backend = MakeBackendWithBatch(cluster_id_, 1, 1, 1);
+    SegmentMountOp mount{"s", "e",        4096, true,
+                         "",  UUID{1, 1}, 4096, UUID{2, 2}};
+    for (uint64_t id : {2, 3}) {
+        mount.segment_id = UUID{1, id};
+        mount.base = id * 4096;
+        auto batch =
+            MakeCaptureBatch(id, id, OpType::SEGMENT_MOUNT, "e",
+                             struct_pack::serialize<std::string>(mount));
+        ASSERT_EQ(ErrorCode::OK,
+                  backend->Put(BuildBatchRecordKey(cluster_id_, id),
+                               EncodeOpLogBatchRecord(batch)));
+    }
+    ASSERT_EQ(
+        ErrorCode::OK,
+        backend->Put(BuildDurablePrefixKey(cluster_id_),
+                     EncodeDurablePrefix({.batch_id = 3, .last_seq = 3})));
+    config_.enable_snapshot_bootstrap = false;
+    config_.oplog_poll_interval_ms = 1;
+    service_ = CreateOplogFollowingStandby(config_, cluster_id_, backend);
+    for (int run = 0; run < 2; ++run) {
+        ASSERT_EQ(ErrorCode::OK, service_->Start("", "", cluster_id_));
+        ASSERT_TRUE(WaitForAppliedSequence(*service_, 3));
+        StandbySnapshot snapshot;
+        ASSERT_TRUE(service_->ExportStandbySnapshot(snapshot));
+        ASSERT_EQ(3u, snapshot.oplog_sequence_id);
+        ASSERT_EQ(1u, snapshot.segments.size());
+        ASSERT_TRUE(snapshot.segments.front().members);
+        EXPECT_EQ(2u, snapshot.segments.front().members->size());
+        EXPECT_EQ(8192u, snapshot.segments.front().capacity);
+        service_->Stop();
+        service_->MarkAppliedCursorForRestart();
+    }
+}
+
 TEST_F(HotStandbyServiceTest, TestWarmStart_WithoutLocalState) {
     auto backend = std::make_shared<FakeHaKvBackend>();
     ASSERT_EQ(

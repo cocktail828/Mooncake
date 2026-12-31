@@ -107,13 +107,13 @@ bool OpLogApplier::ApplyOpLogEntry(const OpLogEntry& entry) {
             ApplyRemove(entry);
             break;
         case OpType::SEGMENT_MOUNT:
-            ApplySegmentMount(entry);
+            applied = ApplySegmentMount(entry);
             break;
         case OpType::SEGMENT_UNMOUNT:
-            ApplySegmentUnmount(entry);
+            applied = ApplySegmentUnmount(entry);
             break;
         case OpType::SEGMENT_UPDATE:
-            ApplySegmentUpdate(entry);
+            applied = ApplySegmentUpdate(entry);
             break;
         case OpType::WEIGHT_METADATA_UPSERT:
             applied = ApplyWeightMetadataUpsert(entry);
@@ -503,57 +503,83 @@ const StandbySegmentRegistry& OpLogApplier::GetSegmentRegistry() const {
     return segment_registry_;
 }
 
-void OpLogApplier::LoadSegmentRegistry(
+bool OpLogApplier::LoadSegmentRegistry(
     const std::vector<StandbySegmentInfo>& segments) {
-    segment_registry_.Clear();
-    for (const auto& seg : segments) {
-        segment_registry_.OnSegmentMount(seg);
-    }
+    return segment_registry_.Load(segments);
 }
 
-void OpLogApplier::ApplySegmentMount(const OpLogEntry& entry) {
+bool OpLogApplier::ApplySegmentMount(const OpLogEntry& entry) {
     SegmentMountOp op;
     if (struct_pack::deserialize_to(op, entry.payload) !=
         struct_pack::errc::ok) {
-        LOG(ERROR) << "Failed to deserialize SEGMENT_MOUNT payload for key "
+        LOG(ERROR) << "Failed to deserialize segment payload for key "
                    << entry.object_key;
-        return;
+        // Preserve legacy handling of unreadable segment payloads.
+        return true;
     }
-    StandbySegmentInfo info;
-    info.segment_name = op.segment_name;
-    info.transport_endpoint = op.transport_endpoint;
-    info.capacity = op.capacity;
-    info.is_memory_segment = op.is_memory_segment;
-    info.file_path = op.file_path;
-    segment_registry_.OnSegmentMount(info);
+    StandbySegmentInfo info{op.segment_name, op.transport_endpoint, op.capacity,
+                            op.is_memory_segment, op.file_path};
+    if (op.segment_id || op.base || op.owner_client_id) {
+        if (!op.segment_id || !op.base || !op.owner_client_id) {
+            LOG(ERROR) << "Incomplete segment identity at sequence "
+                       << entry.sequence_id
+                       << ", endpoint=" << op.transport_endpoint;
+            return false;
+        }
+        info.members.emplace().push_back(
+            {*op.segment_id, *op.base, op.capacity, *op.owner_client_id});
+    }
+    if (segment_registry_.OnSegmentMount(info)) return true;
+    LOG(ERROR) << "Conflicting segment registration at sequence "
+               << entry.sequence_id << ", endpoint=" << op.transport_endpoint
+               << ", segment_id="
+               << (op.segment_id ? UuidToString(*op.segment_id) : "legacy")
+               << ", capacity=" << op.capacity;
+    return false;
 }
 
-void OpLogApplier::ApplySegmentUnmount(const OpLogEntry& entry) {
+bool OpLogApplier::ApplySegmentUnmount(const OpLogEntry& entry) {
     SegmentUnmountOp op;
     if (struct_pack::deserialize_to(op, entry.payload) !=
         struct_pack::errc::ok) {
         LOG(ERROR) << "Failed to deserialize SEGMENT_UNMOUNT payload for key "
                    << entry.object_key;
-        return;
+        return true;
     }
-    segment_registry_.OnSegmentUnmount(op.transport_endpoint);
+    if (segment_registry_.OnSegmentUnmount(op.transport_endpoint,
+                                           op.segment_id))
+        return true;
+    LOG(ERROR) << "Conflicting segment unmount at sequence "
+               << entry.sequence_id << ", endpoint=" << op.transport_endpoint
+               << ", segment_id="
+               << (op.segment_id ? UuidToString(*op.segment_id) : "legacy");
+    return false;
 }
 
-void OpLogApplier::ApplySegmentUpdate(const OpLogEntry& entry) {
+bool OpLogApplier::ApplySegmentUpdate(const OpLogEntry& entry) {
     SegmentUpdateOp op;
     if (struct_pack::deserialize_to(op, entry.payload) !=
         struct_pack::errc::ok) {
-        LOG(ERROR) << "Failed to deserialize SEGMENT_UPDATE payload for key "
+        LOG(ERROR) << "Failed to deserialize segment update payload for key "
                    << entry.object_key;
-        return;
+        return true;
     }
-    StandbySegmentInfo info;
-    info.segment_name = op.segment_name;
-    info.transport_endpoint = op.transport_endpoint;
-    info.capacity = op.capacity;
-    info.is_memory_segment = op.is_memory_segment;
-    info.file_path = op.file_path;
-    segment_registry_.OnSegmentUpdate(info);
+    StandbySegmentInfo info{op.segment_name, op.transport_endpoint, op.capacity,
+                            op.is_memory_segment, op.file_path};
+    if (op.segment_id || op.base || op.owner_client_id) {
+        if (!op.segment_id || !op.base || !op.owner_client_id) {
+            LOG(ERROR) << "Incomplete segment identity at sequence "
+                       << entry.sequence_id
+                       << ", endpoint=" << op.transport_endpoint;
+            return false;
+        }
+        info.members.emplace().push_back(
+            {*op.segment_id, *op.base, op.capacity, *op.owner_client_id});
+    }
+    if (segment_registry_.OnSegmentUpdate(info)) return true;
+    LOG(ERROR) << "Conflicting segment update at sequence " << entry.sequence_id
+               << ", endpoint=" << op.transport_endpoint;
+    return false;
 }
 
 }  // namespace mooncake

@@ -1,6 +1,9 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <deque>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -30,7 +33,27 @@ struct OrphanedReplica {
 // `charged_bytes` of them are counted as allocated on the segment until a
 // client re-adopts it.
 struct OrphanedSegment {
+    // One member for an identified orphan, absent for an endpoint-only orphan.
     StandbySegmentInfo info;
+    const StandbyRegion* Member() const {
+        return info.members ? &info.members->front() : nullptr;
+    }
+    bool Contains(const AllocatedBuffer::Descriptor& buffer) const {
+        auto* member = Member();
+        return !member ||
+               (buffer.buffer_address_ >= member->base &&
+                buffer.buffer_address_ - member->base < member->size &&
+                buffer.size_ <=
+                    member->size - (buffer.buffer_address_ - member->base));
+    }
+    bool Matches(const Segment& segment) const {
+        const auto* member = Member();
+        return info.segment_name == segment.name &&
+               info.transport_endpoint == segment.te_endpoint &&
+               info.capacity == segment.size &&
+               (!member || (member->segment_id == segment.id &&
+                            member->base == segment.base));
+    }
     std::shared_ptr<BufferAllocatorBase> keepalive;
     SegmentLifetime lifetime;
     uint64_t charged_bytes = 0;
@@ -41,99 +64,105 @@ struct OrphanedSegment {
         replicas_by_tenant;
 };
 
-// The segments an HA restore left orphaned, from the restore that installs them
-// to the remount that ends each one.
-//
-// Callers hold the master's state lock: shared to read, exclusive to change.
+// Both endpoint and legacy name aliases refer to the same group during restore.
+using OrphansByAlias =
+    std::unordered_map<std::string, std::map<uint64_t, OrphanedSegment*>>;
+
+inline OrphanedSegment* FindOrphanForAddress(
+    const OrphansByAlias& aliases, const AllocatedBuffer::Descriptor& buffer) {
+    const auto it = aliases.find(buffer.transport_endpoint_);
+    if (it == aliases.end()) return nullptr;
+    auto next = it->second.upper_bound(buffer.buffer_address_);
+    if (next == it->second.begin()) return nullptr;
+    auto* orphan = std::prev(next)->second;
+    const auto* member = orphan->Member();
+    if (member && buffer.buffer_address_ < member->base) return nullptr;
+    if (member && buffer.buffer_address_ - member->base >= member->size)
+        return nullptr;
+    return orphan;
+}
+
+// Callers hold master_state_mutex_: shared for lookups, exclusive for adoption.
 class OrphanedSegments {
    public:
-    // Replaces every orphan with `orphans`, whose names and endpoints are
-    // unique.
-    void Reset(std::vector<OrphanedSegment> orphans) {
+    void Reset(std::deque<OrphanedSegment> orphans) {
         by_name_.clear();
         name_by_endpoint_.clear();
         for (auto& orphan : orphans) {
-            const std::string name = orphan.info.segment_name;
+            const auto name = orphan.info.segment_name;
             name_by_endpoint_[orphan.info.transport_endpoint] = name;
-            by_name_[name] = std::move(orphan);
+            by_name_[name].push_back(std::move(orphan));
         }
     }
 
     bool empty() const { return by_name_.empty(); }
 
-    // Visits each orphaned segment that still accounts for non-zero memory.
     template <typename Func>
     void ForEachChargedSegment(Func&& fn) const {
-        for (const auto& [name, orphan] : by_name_) {
-            if (orphan.charged_bytes > 0) {
-                fn(name, orphan.charged_bytes);
-            }
+        for (const auto& [name, group] : by_name_) {
+            for (const auto& orphan : group)
+                if (orphan.charged_bytes > 0) fn(name, orphan.charged_bytes);
         }
     }
 
-    // The orphan at exactly `endpoint`, or nullptr. A later restore onto the
-    // same endpoint takes over its allocator, lifetime, charge, and replicas,
-    // so the buffers restored before stay alive and are still re-adopted.
-    const OrphanedSegment* FindAtEndpoint(const std::string& endpoint) const {
-        auto it = name_by_endpoint_.find(endpoint);
-        return it == name_by_endpoint_.end() ? nullptr : FindByName(it->second);
+    const OrphanedSegment* Previous(const OrphanedSegment& next) const {
+        const auto it = name_by_endpoint_.find(next.info.transport_endpoint);
+        if (it == name_by_endpoint_.end()) return nullptr;
+        for (const auto& old : by_name_.at(it->second)) {
+            if (!old.Member() && !next.Member()) return &old;
+            if (old.Member() && next.Member() &&
+                old.info.segment_name == next.info.segment_name &&
+                *old.Member() == *next.Member())
+                return &old;
+        }
+        return nullptr;
     }
 
-    // Validates that a client presenting `segment` does not contradict an
-    // orphan it names, or name two different ones.
-    ErrorCode Validate(const Segment& segment) const {
-        const OrphanedSegment* by_endpoint =
-            FindAtEndpoint(segment.te_endpoint);
-        const OrphanedSegment* by_name = FindByName(segment.name);
-        if (by_endpoint != nullptr && by_name != nullptr &&
-            by_endpoint != by_name) {
+    ErrorCode Validate(const Segment& segment, const UUID& owner) const {
+        const auto by_endpoint = name_by_endpoint_.find(segment.te_endpoint);
+        if (by_endpoint != name_by_endpoint_.end() &&
+            by_endpoint->second != segment.name)
             return ErrorCode::INVALID_PARAMS;
+        const auto group = by_name_.find(segment.name);
+        if (group == by_name_.end()) {
+            for (const auto& [name, siblings] : by_name_)
+                for (const auto& orphan : siblings)
+                    if (orphan.Member() &&
+                        orphan.Member()->segment_id == segment.id)
+                        return ErrorCode::INVALID_PARAMS;
+            return ErrorCode::OK;
         }
-        const OrphanedSegment* orphan =
-            by_endpoint != nullptr ? by_endpoint : by_name;
-        return orphan == nullptr ? ErrorCode::OK : CheckMatch(*orphan, segment);
+        if (segment.protocol == "cxl")
+            return ErrorCode::UNAVAILABLE_IN_CURRENT_MODE;
+        const auto* orphan = Find(segment);
+        return orphan && (!orphan->Member() ||
+                          orphan->Member()->owner_client_id == owner)
+                   ? ErrorCode::OK
+                   : ErrorCode::INVALID_PARAMS;
     }
 
-    // The orphan matching `segment`, or nullptr when none matches.
     const OrphanedSegment* Find(const Segment& segment) const {
-        const OrphanedSegment* orphan = FindByName(segment.name);
-        return orphan != nullptr &&
-                       CheckMatch(*orphan, segment) == ErrorCode::OK
-                   ? orphan
-                   : nullptr;
+        const auto group = by_name_.find(segment.name);
+        if (group == by_name_.end()) return nullptr;
+        for (const auto& orphan : group->second)
+            if (orphan.Matches(segment)) return &orphan;
+        return nullptr;
     }
 
-    // Ends the orphan `segment` re-adopts, releasing its placeholder allocator
-    // and standby charge now that the mounted allocator owns usage accounting.
     void Adopt(const Segment& segment) {
-        if (Find(segment) == nullptr) {
-            return;
+        auto group = by_name_.find(segment.name);
+        if (group == by_name_.end()) return;
+        std::erase_if(group->second, [&](const auto& orphan) {
+            return orphan.Matches(segment);
+        });
+        if (group->second.empty()) {
+            name_by_endpoint_.erase(segment.te_endpoint);
+            by_name_.erase(group);
         }
-        OrphanedSegment orphan = std::move(by_name_.at(segment.name));
-        name_by_endpoint_.erase(orphan.info.transport_endpoint);
-        by_name_.erase(segment.name);
     }
 
    private:
-    static ErrorCode CheckMatch(const OrphanedSegment& orphan,
-                                const Segment& segment) {
-        if (segment.protocol == "cxl") {
-            return ErrorCode::UNAVAILABLE_IN_CURRENT_MODE;
-        }
-        if (orphan.info.segment_name != segment.name ||
-            orphan.info.transport_endpoint != segment.te_endpoint ||
-            orphan.info.capacity != segment.size) {
-            return ErrorCode::INVALID_PARAMS;
-        }
-        return ErrorCode::OK;
-    }
-
-    const OrphanedSegment* FindByName(const std::string& name) const {
-        auto it = by_name_.find(name);
-        return it == by_name_.end() ? nullptr : &it->second;
-    }
-
-    std::unordered_map<std::string, OrphanedSegment> by_name_;
+    std::unordered_map<std::string, std::vector<OrphanedSegment>> by_name_;
     std::unordered_map<std::string, std::string> name_by_endpoint_;
 };
 

@@ -194,32 +194,42 @@ ErrorCode HotStandbyService::PrepareBootstrapBaselineLocked(
         metadata_store_ = std::make_unique<StandbyMetadataStore>();
     }
 
-    oplog_applier_ =
-        std::make_unique<OpLogApplier>(metadata_store_.get(), cluster_id_);
-    if (batch_oplog_snapshot_provider_ && config_.enable_snapshot_bootstrap) {
-        if (preserve_promotion_baseline_ && metadata_store_ &&
-            batch_snapshot_baseline_) {
-            const uint64_t preserved_seq = batch_snapshot_baseline_->last_seq;
-            oplog_applier_->Recover(preserved_seq);
-            if (!preserved_segments_.empty()) {
-                oplog_applier_->LoadSegmentRegistry(preserved_segments_);
-            }
-            preserved_segments_.clear();
-            preserve_promotion_baseline_ = false;
-            applied_seq_id_.store(preserved_seq, std::memory_order_release);
-            primary_seq_id_.store(preserved_seq, std::memory_order_release);
-            HAMetricManager::instance().set_oplog_applied_sequence_id(
-                static_cast<int64_t>(preserved_seq));
-            baseline_seq_id = preserved_seq;
-            LOG(INFO) << "Standby restart resumes preserved promotion cursor, "
-                      << "applied_seq=" << preserved_seq
-                      << ", batch_id=" << batch_snapshot_baseline_->batch_id;
-            return ErrorCode::OK;
+    const bool use_snapshot =
+        batch_oplog_snapshot_provider_ && config_.enable_snapshot_bootstrap;
+    // Warm restart can reuse its in-memory cursor only with the applier that
+    // owns the corresponding region registry. A detached handoff supplies both.
+    const bool reuse_applier = oplog_applier_ && local_last_seq_id > 0 &&
+                               !use_snapshot && !preserve_promotion_baseline_;
+    if (!reuse_applier) {
+        oplog_applier_ =
+            std::make_unique<OpLogApplier>(metadata_store_.get(), cluster_id_);
+    }
+    if (preserve_promotion_baseline_ && metadata_store_ &&
+        batch_snapshot_baseline_) {
+        const uint64_t preserved_seq = batch_snapshot_baseline_->last_seq;
+        if (!oplog_applier_->LoadSegmentRegistry(preserved_segments_)) {
+            LOG(ERROR) << "Invalid preserved segment registry at sequence "
+                       << preserved_seq;
+            return ErrorCode::INVALID_PARAMS;
         }
+        oplog_applier_->Recover(preserved_seq);
+        preserved_segments_.clear();
+        preserve_promotion_baseline_ = false;
+        applied_seq_id_.store(preserved_seq, std::memory_order_release);
+        primary_seq_id_.store(preserved_seq, std::memory_order_release);
+        HAMetricManager::instance().set_oplog_applied_sequence_id(
+            static_cast<int64_t>(preserved_seq));
+        baseline_seq_id = preserved_seq;
+        LOG(INFO) << "Standby restart resumes preserved promotion cursor, "
+                  << "applied_seq=" << preserved_seq
+                  << ", batch_id=" << batch_snapshot_baseline_->batch_id;
+        return ErrorCode::OK;
+    }
+    if (use_snapshot) {
         preserve_promotion_baseline_ = false;
         return LoadBatchOpLogSnapshotBaselineLocked(baseline_seq_id, cancelled);
     }
-    if (has_recoverable_local_state) {
+    if (has_recoverable_local_state || reuse_applier) {
         LOG(INFO) << "Standby warm start: reuse local metadata (keys="
                   << metadata_store_->GetKeyCount()
                   << "), recover last_seq_id=" << local_last_seq_id;

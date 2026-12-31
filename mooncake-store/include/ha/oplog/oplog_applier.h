@@ -55,15 +55,15 @@ class OpLogApplier {
     void Recover(uint64_t last_applied_sequence_id);
 
     const StandbySegmentRegistry& GetSegmentRegistry() const;
-    void ApplySegmentMount(const OpLogEntry& entry);
-    void ApplySegmentUnmount(const OpLogEntry& entry);
-    void ApplySegmentUpdate(const OpLogEntry& entry);
+    bool ApplySegmentMount(const OpLogEntry& entry);
+    bool ApplySegmentUnmount(const OpLogEntry& entry);
+    bool ApplySegmentUpdate(const OpLogEntry& entry);
 
     /**
      * @brief Load segment registry from snapshot baseline.
      * Clears existing registry and replaces with given segments.
      */
-    void LoadSegmentRegistry(const std::vector<StandbySegmentInfo>& segments);
+    bool LoadSegmentRegistry(const std::vector<StandbySegmentInfo>& segments);
 
    private:
     /**

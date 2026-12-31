@@ -1,4 +1,5 @@
 #include "ha/snapshot/batch_oplog/codec.h"
+#include "ha/oplog/oplog_types.h"
 
 #include <gtest/gtest.h>
 
@@ -9,6 +10,15 @@
 namespace mooncake::test {
 
 namespace {
+
+struct LegacyEndpoint {
+    std::string name;
+    std::string endpoint;
+    uint64_t capacity;
+    bool memory;
+    std::string path;
+    YLT_REFL(LegacyEndpoint, name, endpoint, capacity, memory, path);
+};
 
 struct LegacyStandbyObjectMetadata {
     UUID client_id{0, 0};
@@ -56,6 +66,78 @@ TEST(BatchOpLogSnapshotCodecTest, SegmentsRoundTrip) {
     EXPECT_EQ("127.0.0.1:12345", decoded->front().transport_endpoint);
     EXPECT_EQ(4096u, decoded->front().capacity);
     EXPECT_TRUE(decoded->front().is_memory_segment);
+}
+
+TEST(BatchOpLogSnapshotCodecTest, RegionSnapshotVersionBoundary) {
+    // Release bytes for vector<StandbySegmentInfo> from upstream 1675ca8c.
+    const std::vector<uint8_t> old{0xaa, 0x2b, 0x24, 0x6a, 1, 1, 0x73,
+                                   1,    0x65, 0,    4,    0, 0, 0,
+                                   0,    0,    0,    1,    0};
+    auto endpoints = DecodeBatchOpLogSnapshotSegments(old);
+    ASSERT_TRUE(endpoints);
+    ASSERT_EQ(1u, endpoints->size());
+    auto& endpoint = endpoints->front();
+    EXPECT_FALSE(endpoint.members);
+    EXPECT_EQ(1024u, endpoint.capacity);
+    endpoint.members.emplace().push_back({{0, 1}, 4096, 1024, {0, 2}});
+    auto encoded = EncodeBatchOpLogSnapshotSegments(*endpoints);
+    std::vector<LegacyEndpoint> old_reader;
+    EXPECT_NE(struct_pack::errc::ok,
+              struct_pack::deserialize_to(old_reader, encoded));
+    auto decoded = DecodeBatchOpLogSnapshotSegments(encoded);
+    ASSERT_TRUE(decoded);
+    EXPECT_EQ(endpoint.members, decoded->front().members);
+
+    // An old log reader can deserialize a new mount and loses its identity.
+    SegmentMountOp mount{"s", "e",        1024, true,
+                         "",  UUID{0, 1}, 4096, UUID{0, 2}};
+    LegacyEndpoint legacy_mount;
+    EXPECT_EQ(struct_pack::errc::ok,
+              struct_pack::deserialize_to(legacy_mount,
+                                          struct_pack::serialize(mount)));
+    EXPECT_EQ("e", legacy_mount.endpoint);
+    EXPECT_EQ(1024u, legacy_mount.capacity);
+}
+
+TEST(BatchOpLogSnapshotCodecTest,
+     RejectInvalidRegionBaselineWithoutReplacingCatalog) {
+    StandbySegmentInfo info{"s", "e", 128, true, ""};
+    auto& members = info.members.emplace();
+    members.push_back({{1, 1}, 1024, 64, {2, 2}});
+    members.push_back({{1, 2}, 1088, 64, {2, 2}});
+    StandbySegmentRegistry registry;
+    ASSERT_TRUE(registry.Load({info}));
+    for (int fault = 0; fault < 7; ++fault) {
+        std::vector<StandbySegmentInfo> bad{info};
+        auto& region = bad.front().members->back();
+        switch (fault) {
+            case 0:
+                bad.front().capacity++;
+                break;
+            case 1:
+                region.size = 0;
+                break;
+            case 2:
+                region.base--;
+                break;
+            case 3:
+                region.base = UINT64_MAX;
+                break;
+            case 4:
+                region.segment_id = members.front().segment_id;
+                break;
+            case 5:
+                bad.push_back(info);
+                break;
+            case 6:
+                bad.push_back(info);
+                bad.back().transport_endpoint = "other";
+                break;
+        }
+        SCOPED_TRACE(fault);
+        EXPECT_FALSE(registry.Load(bad));
+        EXPECT_EQ(info.members, registry.GetSegment("e")->members);
+    }
 }
 
 TEST(BatchOpLogSnapshotCodecTest, ObjectChunkRoundTripsAndChecksEnvelope) {

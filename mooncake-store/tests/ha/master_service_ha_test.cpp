@@ -29,6 +29,8 @@
 #include <unistd.h>
 
 #include "hot_standby_service.h"
+#include "config/replica_selection_config.h"
+#include "ha/snapshot/batch_oplog/codec.h"
 #include "ha/kv/ha_kv_backend.h"
 #include "ha/oplog/mock_metadata_store.h"
 #include "ha/oplog/oplog_batch_codec.h"
@@ -1251,6 +1253,407 @@ class MasterServiceHATest : public ::testing::Test {
 };
 
 class MasterServiceBatchRecordE2ETest : public MasterServiceHATest {};
+
+TEST_F(MasterServiceHATest, ReplaySiblingRegionsAtOneEndpoint) {
+    const std::string cluster = "sibling_regions";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    MasterService primary(MasterServiceConfig::builder()
+                              .set_enable_ha(true)
+                              .set_enable_oplog(true)
+                              .set_cluster_id(cluster)
+                              .set_memory_allocator(BufferAllocatorType::OFFSET)
+                              .set_oplog_batch_max_entries(1)
+                              .build());
+    ASSERT_EQ(
+        ErrorCode::OK,
+        MasterServiceTestPeer(primary).SetBatchOpLogBackendForTesting(backend));
+    const UUID owner = generate_uuid();
+    const size_t region_size = 16 << 20;
+    const std::string endpoint = "shared:1234";
+    OpLogBatchStorage storage(cluster, *backend);
+    StandbyMetadataStore metadata;
+    OpLogApplier applier(&metadata, cluster);
+    StandbyMetadataStore restarted_metadata;
+    OpLogApplier restarted(&restarted_metadata, cluster);
+    bool replay_suffix = false;
+    std::vector<Segment> regions;
+    uint64_t sequence = 0;
+    auto replay = [&](OpType type) {
+        OpLogBatchRecord batch;
+        ReadBatchEventually(storage, ++sequence, batch);
+        ASSERT_EQ(1u, batch.entries.size());
+        ASSERT_EQ(type, batch.entries[0].op_type);
+        ASSERT_TRUE(applier.ApplyOpLogEntry(batch.entries[0]));
+        if (replay_suffix) {
+            ASSERT_TRUE(restarted.ApplyOpLogEntry(batch.entries[0]));
+        }
+    };
+    for (int i = 0; i < 3; ++i) {
+        auto segment = MakeSegment(
+            "shared", kDefaultSegmentBase + 2 * i * region_size, region_size);
+        segment.te_endpoint = endpoint;
+        segment.locality = SegmentLocality{i, {"mlx5_" + std::to_string(i)}};
+        ASSERT_TRUE(primary.MountSegment(segment, owner));
+        regions.push_back(segment);
+        replay(OpType::SEGMENT_MOUNT);
+    }
+    auto record = applier.GetSegmentRegistry().GetSegment(endpoint);
+    ASSERT_TRUE(record);
+    EXPECT_EQ(3 * region_size, record->capacity);
+    ASSERT_TRUE(record->members);
+    ASSERT_EQ(3u, record->members->size());
+    for (size_t i = 0; i < regions.size(); ++i) {
+        const auto& member = record->members->at(i);
+        EXPECT_EQ(regions[i].id, member.segment_id);
+        EXPECT_EQ(owner, member.owner_client_id);
+        EXPECT_EQ(regions[i].base, member.base);
+        EXPECT_EQ(regions[i].size, member.size);
+    }
+
+    // Without HCA hints, using over half a region forces the second allocation
+    // onto a different surviving member. With hints, exercise the 4 MiB case.
+    const size_t bytes = StoreHcaAffinityEnabled() ? 4 << 20 : 9 << 20;
+    std::vector<Replica::Descriptor> written;
+    auto put = [&](int index) {
+        const std::string key = "k" + std::to_string(index);
+        ReplicateConfig config;
+        config.preferred_hca_names = regions[index].locality->hca_names;
+        auto start =
+            primary.PutStart(owner, key, kDefaultTenant, bytes, config);
+        ASSERT_TRUE(start);
+        ASSERT_EQ(1u, start->size());
+        written.push_back(start->front());
+        const auto address = written.back()
+                                 .get_memory_descriptor()
+                                 .buffer_descriptor.buffer_address_;
+        auto actual = std::find_if(
+            regions.begin(), regions.end(), [&](const auto& region) {
+                return address >= region.base &&
+                       address - region.base <= region.size - bytes;
+            });
+        ASSERT_NE(actual, regions.end());
+        if (StoreHcaAffinityEnabled() || index == 2) {
+            ASSERT_EQ(actual->id, regions[index].id);
+        }
+        std::iter_swap(regions.begin() + index, actual);
+        ASSERT_TRUE(
+            primary.PutEnd(owner, key, kDefaultTenant, ReplicaType::MEMORY));
+        replay(OpType::PUT_END);
+    };
+    ASSERT_NO_FATAL_FAILURE(put(0));
+    auto segments =
+        DecodeBatchOpLogSnapshotSegments(EncodeBatchOpLogSnapshotSegments(
+            applier.GetSegmentRegistry().GetAllSegments()));
+    ASSERT_TRUE(segments);
+    std::vector<StandbyObjectEntry> captured;
+    metadata.Snapshot(captured);
+    ASSERT_EQ(1u, captured.size());
+    auto chunk = DecodeBatchOpLogSnapshotObjectChunk(
+        EncodeBatchOpLogSnapshotObjectChunk(0, captured), 0, 1);
+    ASSERT_TRUE(chunk);
+    const auto& object = chunk->objects.front();
+    ASSERT_TRUE(restarted_metadata.RestoreMetadata(object.tenant_id, object.key,
+                                                   object.metadata));
+    ASSERT_TRUE(restarted.LoadSegmentRegistry(*segments));
+    restarted.Recover(sequence);
+    replay_suffix = true;
+
+    ASSERT_TRUE(primary.UnmountSegment(regions[1].id, owner));
+    replay(OpType::SEGMENT_UNMOUNT);
+    record = applier.GetSegmentRegistry().GetSegment(endpoint);
+    ASSERT_TRUE(record);
+    EXPECT_EQ(2 * region_size, record->capacity);
+    ASSERT_NO_FATAL_FAILURE(put(2));
+
+    DurablePrefix prefix;
+    ASSERT_EQ(ErrorCode::OK, storage.ReadDurablePrefix(prefix));
+    ASSERT_EQ(sequence, prefix.last_seq);
+    for (bool suffix : {false, true}) {
+        auto& source = suffix ? restarted_metadata : metadata;
+        auto& replayed = suffix ? restarted : applier;
+        ASSERT_EQ(sequence + 1, replayed.GetExpectedSequenceId());
+        auto live = replayed.GetSegmentRegistry().GetAllSegments();
+        ASSERT_EQ(1u, live.size());
+        EXPECT_EQ(record->members, live.front().members);
+        ASSERT_TRUE(live.front().members);
+        ASSERT_EQ(2u, live.front().members->size());
+        for (int index : {0, 2}) {
+            const auto obj = source.GetMetadata(kDefaultTenant.value(),
+                                                "k" + std::to_string(index));
+            ASSERT_TRUE(obj);
+            ASSERT_EQ(1u, obj->replicas.size());
+            const auto& buffer =
+                obj->replicas.front().get_memory_descriptor().buffer_descriptor;
+            ASSERT_EQ(endpoint, buffer.transport_endpoint_);
+            const auto& members = *live.front().members;
+            auto contains = [&](const auto& member) {
+                return buffer.buffer_address_ >= member.base &&
+                       buffer.size_ <= member.size &&
+                       buffer.buffer_address_ - member.base <=
+                           member.size - buffer.size_;
+            };
+            ASSERT_EQ(1,
+                      std::count_if(members.begin(), members.end(), contains));
+            const auto member =
+                std::find_if(members.begin(), members.end(), contains);
+            EXPECT_EQ(owner, member->owner_client_id);
+            EXPECT_EQ(regions[index].id, member->segment_id);
+        }
+        EXPECT_EQ(2 * region_size, live.front().capacity);
+        std::vector<StandbyObjectEntry> objects;
+        source.Snapshot(objects);
+        ASSERT_EQ(2u, objects.size());
+        ReplicaID max_id;
+        ASSERT_TRUE(source.ValidateReplicaIds(max_id));
+        for (bool batch : {false, true}) {
+            MasterService promoted(
+                MasterServiceConfig::builder()
+                    .set_memory_allocator(BufferAllocatorType::OFFSET)
+                    .build());
+            ASSERT_TRUE(batch ? promoted.RestoreFromBatchOpLogPromotion(
+                                    source, prefix, live, max_id, 1)
+                              : promoted.RestoreFromStandbySnapshot(
+                                    objects, sequence, live));
+            EXPECT_EQ(2 * bytes,
+                      promoted.GetStorageUsageSnapshot().memory.used_bytes);
+            ASSERT_FALSE(
+                promoted.ReMountSegment({regions[0]}, generate_uuid()));
+            for (int index : {0, 2}) {
+                auto wrong = regions[index];
+                wrong.id = generate_uuid();
+                ASSERT_FALSE(promoted.ReMountSegment({wrong}, owner));
+                wrong = regions[index];
+                wrong.base += 1024;
+                ASSERT_FALSE(promoted.ReMountSegment({wrong}, owner));
+                wrong = regions[index];
+                wrong.size /= 2;
+                ASSERT_FALSE(promoted.ReMountSegment({wrong}, owner));
+                ASSERT_TRUE(promoted.ReMountSegment({regions[index]}, owner));
+                ASSERT_TRUE(promoted.ReMountSegment({regions[index]}, owner));
+                auto result = promoted.GetReplicaList(
+                    "k" + std::to_string(index), kDefaultTenant);
+                ASSERT_TRUE(result);
+                ASSERT_EQ(1u, result->replicas.size());
+                const auto& replica = result->replicas.front();
+                const auto& buffer =
+                    replica.get_memory_descriptor().buffer_descriptor;
+                const auto& expected = written[index / 2];
+                EXPECT_EQ(expected.id, replica.id);
+                EXPECT_EQ(ReplicaStatus::COMPLETE, replica.status);
+                EXPECT_EQ(bytes, buffer.size_);
+                EXPECT_EQ(endpoint, buffer.transport_endpoint_);
+                EXPECT_EQ(expected.get_memory_descriptor()
+                              .buffer_descriptor.buffer_address_,
+                          buffer.buffer_address_);
+                EXPECT_EQ(2 * bytes,
+                          promoted.GetStorageUsageSnapshot().memory.used_bytes);
+            }
+        }
+    }
+}
+
+TEST_F(MasterServiceHATest, RegionRemountAndRetirementRetries) {
+    const std::string cluster = "region_retirement";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    MasterService primary(MasterServiceConfig::builder()
+                              .set_enable_ha(true)
+                              .set_enable_oplog(true)
+                              .set_cluster_id(cluster)
+                              .set_oplog_batch_max_entries(1)
+                              .set_memory_allocator(BufferAllocatorType::OFFSET)
+                              .build());
+    auto* writer = InstallRejectOnceWriter(primary, backend);
+    ASSERT_TRUE(writer);
+    OpLogBatchStorage storage(cluster, *backend);
+    StandbyMetadataStore store;
+    OpLogApplier applier(&store, cluster);
+    const UUID owner = generate_uuid();
+    const auto first = MakeSegment("same", kDefaultSegmentBase, 16 << 20);
+    const auto second = MakeSegment("same", first.base + first.size, 8 << 20);
+    uint64_t seq = 0;
+    auto apply = [&](OpType type, const UUID& id) {
+        OpLogBatchRecord batch;
+        ReadBatchEventually(storage, ++seq, batch);
+        ASSERT_EQ(1u, batch.entries.size());
+        const auto& entry = batch.entries.front();
+        ASSERT_EQ(type, entry.op_type);
+        if (type == OpType::SEGMENT_UNMOUNT) {
+            SegmentUnmountOp op;
+            ASSERT_EQ(struct_pack::errc::ok,
+                      struct_pack::deserialize_to(op, entry.payload));
+            ASSERT_EQ(id, op.segment_id);
+        }
+        ASSERT_TRUE(applier.ApplyOpLogEntry(entry));
+    };
+    ASSERT_TRUE(primary.MountSegment(first, owner));
+    apply(OpType::SEGMENT_MOUNT, first.id);
+    ASSERT_TRUE(primary.MountSegment(second, owner));
+    apply(OpType::SEGMENT_MOUNT, second.id);
+    ASSERT_TRUE(primary.ReMountSegment({first}, owner));
+    apply(OpType::SEGMENT_MOUNT, first.id);
+    auto record = applier.GetSegmentRegistry().GetSegment(first.te_endpoint);
+    ASSERT_TRUE(record);
+    EXPECT_EQ(first.size + second.size, record->capacity);
+    ASSERT_TRUE(primary.GracefulUnmountSegment(second.id, owner, 0));
+    apply(OpType::SEGMENT_UNMOUNT, second.id);
+    record = applier.GetSegmentRegistry().GetSegment(first.te_endpoint);
+    ASSERT_TRUE(record);
+    EXPECT_EQ(first.size, record->capacity);
+    auto session = ClientRecordForTesting(primary, owner);
+    ASSERT_TRUE(session);
+    StopClientSessionsForTesting(primary);
+    const auto now = ClientLivenessRecord::Clock::now();
+    ASSERT_EQ(session->Evaluate(now, std::chrono::seconds::zero(),
+                                std::chrono::seconds::zero()),
+              ClientLivenessTransition::BECAME_SUSPECTED);
+    ASSERT_EQ(session->Evaluate(now, std::chrono::seconds::zero(),
+                                std::chrono::seconds::zero()),
+              ClientLivenessTransition::BECAME_OFFLINE);
+    ClientOffboardingJob job;
+    job.client_id = owner;
+    job.retired_session = session;
+    writer->RejectNextSegmentUnmount();
+    ASSERT_FALSE(ProcessClientOffboardingForTesting(primary, job));
+    ASSERT_TRUE(ProcessClientOffboardingForTesting(primary, job));
+    apply(OpType::SEGMENT_UNMOUNT, first.id);
+    EXPECT_FALSE(applier.GetSegmentRegistry().HasSegment(first.te_endpoint));
+}
+
+TEST_F(MasterServiceHATest, PromoteNineSiblingRegionObjects) {
+    constexpr size_t mib = 1 << 20;
+    for (size_t bytes : {4 * mib, 8 * mib}) {
+        std::vector<StandbySegmentInfo> endpoints;
+        std::vector<StandbyObjectEntry> objects;
+        std::vector<std::vector<Segment>> regions(3);
+        StandbyMetadataStore source;
+        std::vector<UUID> owners;
+        for (size_t i = 0; i < 3; ++i) {
+            owners.push_back(generate_uuid());
+            const auto endpoint = "store:" + std::to_string(i);
+            auto info = MakeStandbyMemorySegment(endpoint, 48 * mib);
+            auto& members = info.members.emplace();
+            for (size_t j = 0; j < 3; ++j) {
+                auto segment = MakeSegment(
+                    endpoint, kDefaultSegmentBase + j * 32 * mib, 16 * mib);
+                regions[i].push_back(segment);
+                members.push_back(
+                    {segment.id, segment.base, segment.size, owners.back()});
+                auto obj = MakeStandbyObject(endpoint + "-" + std::to_string(j),
+                                             endpoint, bytes);
+                auto& desc = obj.metadata.replicas.front();
+                desc.id = 1 + objects.size();
+                desc.get_memory_descriptor().buffer_descriptor.buffer_address_ =
+                    segment.base;
+                ASSERT_TRUE(
+                    source.PutMetadata(obj.tenant_id, obj.key, obj.metadata));
+                objects.push_back(std::move(obj));
+            }
+            endpoints.push_back(std::move(info));
+        }
+        for (bool batch : {false, true}) {
+            MasterService master(
+                MasterServiceConfig::builder()
+                    .set_memory_allocator(BufferAllocatorType::OFFSET)
+                    .build());
+            ASSERT_TRUE(batch ? master.RestoreFromBatchOpLogPromotion(
+                                    source, {.batch_id = 1, .last_seq = 1},
+                                    endpoints, 9, 2)
+                              : master.RestoreFromStandbySnapshot(objects, 1,
+                                                                  endpoints));
+            ASSERT_EQ(9u, master.GetKeyCount());
+            for (size_t i = 0; i < 3; ++i)
+                ASSERT_TRUE(master.ReMountSegment(regions[i], owners[i]));
+            EXPECT_EQ(9 * bytes,
+                      master.GetStorageUsageSnapshot().memory.used_bytes);
+            for (const auto& obj : objects) {
+                auto result = master.GetReplicaList(obj.key, kDefaultTenant);
+                ASSERT_TRUE(result);
+                ASSERT_EQ(1u, result->replicas.size());
+                const auto& desc = result->replicas.front();
+                ASSERT_EQ(ReplicaStatus::COMPLETE, desc.status);
+                EXPECT_EQ(obj.metadata.replicas.front().id, desc.id);
+                const auto& buffer =
+                    desc.get_memory_descriptor().buffer_descriptor;
+                const auto& expected = obj.metadata.replicas.front()
+                                           .get_memory_descriptor()
+                                           .buffer_descriptor;
+                EXPECT_EQ(expected.buffer_address_, buffer.buffer_address_);
+                EXPECT_EQ(expected.transport_endpoint_,
+                          buffer.transport_endpoint_);
+                EXPECT_EQ(bytes, buffer.size_);
+            }
+            auto next = master.PutStart(owners[0], "after", kDefaultTenant,
+                                        4096, ReplicateConfig{});
+            ASSERT_TRUE(next);
+            const auto& allocation =
+                next->front().get_memory_descriptor().buffer_descriptor;
+            for (const auto& obj : objects) {
+                const auto& old = obj.metadata.replicas.front()
+                                      .get_memory_descriptor()
+                                      .buffer_descriptor;
+                if (old.transport_endpoint_ == allocation.transport_endpoint_) {
+                    EXPECT_TRUE(allocation.buffer_address_ >=
+                                    old.buffer_address_ + bytes ||
+                                allocation.buffer_address_ + allocation.size_ <=
+                                    old.buffer_address_);
+                }
+            }
+        }
+    }
+}
+
+TEST_F(MasterServiceHATest, PromotionRequiresFullRangeInsideLiveRegion) {
+    const auto owner = generate_uuid();
+    auto info = MakeStandbyMemorySegment("range", 8192);
+    const auto first = MakeSegment("range", kDefaultSegmentBase, 4096);
+    const auto last = MakeSegment("range", first.base + 8192, 4096);
+    info.members.emplace(
+        std::vector<StandbyRegion>{{first.id, first.base, first.size, owner},
+                                   {last.id, last.base, last.size, owner}});
+    auto good = MakeStandbyObject("good", "range", 1024);
+    good.metadata.replicas.front()
+        .get_memory_descriptor()
+        .buffer_descriptor.buffer_address_ = last.base;
+    for (auto [address, bytes, stale] :
+         std::vector<std::tuple<uintptr_t, size_t, bool>>{
+             {first.base + first.size, 512, true},
+             {first.base + first.size - 32, 64, false},
+             {first.base, first.size + 1, false},
+             {std::numeric_limits<uintptr_t>::max() - 10, 64, false}}) {
+        SCOPED_TRACE(address);
+        auto invalid = MakeStandbyObject("invalid", "range", bytes);
+        invalid.metadata.replicas.front().id = 2;
+        invalid.metadata.replicas.front()
+            .get_memory_descriptor()
+            .buffer_descriptor.buffer_address_ = address;
+        StandbyMetadataStore source;
+        for (const auto* obj : {&good, &invalid})
+            ASSERT_TRUE(
+                source.PutMetadata(obj->tenant_id, obj->key, obj->metadata));
+        for (bool batch : {false, true}) {
+            MasterService master(
+                MasterServiceConfig::builder()
+                    .set_memory_allocator(BufferAllocatorType::OFFSET)
+                    .build());
+            auto result = batch ? master.RestoreFromBatchOpLogPromotion(
+                                      source, {.batch_id = 1, .last_seq = 1},
+                                      {info}, 2, 1)
+                                : master.RestoreFromStandbySnapshot(
+                                      {good, invalid}, 1, {info});
+            if (batch && !stale) {
+                ASSERT_FALSE(result);
+                EXPECT_EQ(ErrorCode::INVALID_PARAMS, result.error());
+                EXPECT_EQ(0u, master.GetKeyCount());
+            } else {
+                ASSERT_TRUE(result);
+                ASSERT_EQ(1u, master.GetKeyCount());
+                ASSERT_TRUE(master.ReMountSegment({first, last}, owner));
+                EXPECT_TRUE(master.GetReplicaList("good", kDefaultTenant));
+                EXPECT_FALSE(master.GetReplicaList("invalid", kDefaultTenant));
+            }
+        }
+    }
+}
 
 TEST_F(MasterServiceHATest, PutStartWithoutMemorySegmentsDoesNotArmEviction) {
     MasterService service(MasterServiceConfig::builder()

@@ -181,12 +181,14 @@ class RebootstrapTest : public ::testing::Test {
         backend_->Put(BuildDurablePrefixKey("n09"),
                       EncodeDurablePrefix({.batch_id = id, .last_seq = id}));
     }
-    void Publish(uint64_t id, const std::string& key, bool fallback) {
+    void Publish(uint64_t id, const std::string& key, bool fallback,
+                 std::optional<StandbySegmentInfo> endpoint = std::nullopt) {
         const auto snapshot_id = std::to_string(id) + "-1";
-        const auto segments = EncodeBatchOpLogSnapshotSegments(
-            {{.segment_name = key,
-              .transport_endpoint = key + ":1234",
-              .file_path = ""}});
+        const auto segments =
+            EncodeBatchOpLogSnapshotSegments({endpoint.value_or(
+                StandbySegmentInfo{.segment_name = key,
+                                   .transport_endpoint = key + ":1234",
+                                   .file_path = ""})});
         const auto segment_key =
             ha::BuildBatchOpLogSnapshotSegmentsKey("snapshots", snapshot_id);
         ASSERT_TRUE(objects_->UploadBuffer(segment_key, segments));
@@ -288,6 +290,48 @@ class RebootstrapTest : public ::testing::Test {
     std::unique_ptr<HotStandbyService> service_;
     std::shared_ptr<AdvancingSuffixLagBackend> lag_backend_;
 };
+
+TEST_F(RebootstrapTest, PromotesMemberSnapshotWithPartialUnmountSuffix) {
+    service_->Stop();
+    StandbySegmentInfo endpoint{"owner", "shared:1234", 3072, true, ""};
+    endpoint.members.emplace(
+        std::vector<StandbyRegion>{{{0, 1}, 1024, 1024, {1, 2}},
+                                   {{0, 2}, 2048, 1024, {1, 2}},
+                                   {{0, 3}, 3072, 1024, {1, 2}}});
+    Publish(3, "keys", false, endpoint);
+    OpLogEntry entry;
+    entry.op_type = OpType::SEGMENT_UNMOUNT;
+    entry.sequence_id = 4;
+    entry.object_key = endpoint.transport_endpoint;
+    entry.payload = struct_pack::serialize<std::string>(
+        SegmentUnmountOp{entry.object_key, UUID{0, 2}});
+    entry.checksum = ComputeOpLogChecksum(entry.payload);
+    OpLogBatchRecord batch;
+    batch.first_seq = batch.last_seq = batch.batch_id = 4;
+    batch.entries = {entry};
+    ASSERT_EQ(ErrorCode::OK, backend_->Put(BuildBatchRecordKey("n09", 4),
+                                           EncodeOpLogBatchRecord(batch)));
+    Prefix(4);
+    HotStandbyConfig config;
+    config.enable_snapshot_bootstrap = true;
+    config.enable_verification = false;
+    service_ = std::make_unique<HotStandbyService>(config);
+    service_->SetCatchUpBatchKvBackendForTesting(backend_);
+    service_->SetBatchOpLogSnapshotProvider(
+        std::make_unique<BatchOpLogSnapshotProvider>("n09", *backend_,
+                                                     *objects_, "snapshots"));
+    ASSERT_EQ(ErrorCode::OK, service_->Start("", "", "n09"));
+    auto handoff = service_->PromoteAndDetachBatchOpLogStore();
+    ASSERT_TRUE(handoff);
+    ASSERT_EQ(4u, handoff->applied_cursor.last_seq);
+    ASSERT_EQ(4u, handoff->applied_cursor.batch_id);
+    ASSERT_EQ(2u, handoff->metadata_store->GetKeyCount());
+    ASSERT_EQ(1u, handoff->segments.size());
+    ASSERT_EQ(2048u, handoff->segments.front().capacity);
+    ASSERT_TRUE(handoff->segments.front().members);
+    endpoint.members->erase(endpoint.members->begin() + 1);
+    EXPECT_EQ(endpoint.members, handoff->segments.front().members);
+}
 
 TEST_F(RebootstrapTest, SnapshotBootstrapWithoutSuffixSetsAppliedMetric) {
     // SetUp publishes a snapshot covering seq 1 with no OpLog suffix beyond it.

@@ -114,25 +114,6 @@ AttemptResult ReadDescriptorObject(SnapshotObjectStore& object_store,
     return {AttemptDisposition::kSuccess, ErrorCode::OK, {}};
 }
 
-bool ValidateSegments(const std::vector<StandbySegmentInfo>& segments) {
-    std::unordered_set<std::string> endpoints;
-    for (const auto& segment : segments) {
-        if (segment.transport_endpoint.empty() ||
-            !endpoints.insert(segment.transport_endpoint).second) {
-            return false;
-        }
-    }
-    return true;
-}
-
-void CopyRegistry(const StandbySegmentRegistry& source,
-                  StandbySegmentRegistry& destination) {
-    destination.Clear();
-    for (const auto& segment : source.GetAllSegments()) {
-        destination.OnSegmentMount(segment);
-    }
-}
-
 bool WaitForCancellation(
     std::chrono::milliseconds delay, const std::function<bool()>& cancelled,
     const BatchOpLogSnapshotProvider::CancellationWait& wait_cancelled) {
@@ -313,9 +294,14 @@ AttemptResult RestorePointer(
     }
     auto decoded_segments = DecodeBatchOpLogSnapshotSegments(segments_bytes);
     std::vector<uint8_t>().swap(segments_bytes);
-    if (!decoded_segments || !ValidateSegments(*decoded_segments)) {
-        return Invalid();
+    if (!decoded_segments) return Invalid();
+    std::unique_ptr<OpLogApplier> owned_applier;
+    OpLogApplier* applier = supplied_applier;
+    if (applier == nullptr) {
+        owned_applier = std::make_unique<OpLogApplier>(&metadata, cluster_id);
+        applier = owned_applier.get();
     }
+    if (!applier->LoadSegmentRegistry(*decoded_segments)) return Invalid();
 
     if (manifest.object_storage) {
         const auto& objects = *manifest.object_storage;
@@ -354,13 +340,6 @@ AttemptResult RestorePointer(
         }
     }
 
-    std::unique_ptr<OpLogApplier> owned_applier;
-    OpLogApplier* applier = supplied_applier;
-    if (applier == nullptr) {
-        owned_applier = std::make_unique<OpLogApplier>(&metadata, cluster_id);
-        applier = owned_applier.get();
-    }
-    applier->LoadSegmentRegistry(*decoded_segments);
     const DurablePrefix baseline{.batch_id = descriptor.last_included_batch_id,
                                  .last_seq = descriptor.last_included_seq};
     applier->Recover(baseline.last_seq);
@@ -418,7 +397,8 @@ AttemptResult RestorePointer(
     if (!metadata.ValidateReplicaIds(live_max_replica_id)) {
         return Invalid(ErrorCode::DESERIALIZE_FAIL);
     }
-    CopyRegistry(applier->GetSegmentRegistry(), registry);
+    if (!registry.Load(applier->GetSegmentRegistry().GetAllSegments()))
+        return Invalid();
     uint64_t chunk_bytes = 0;
     for (const auto& chunk : manifest.object_chunks)
         chunk_bytes += chunk.stored_size;
@@ -477,7 +457,8 @@ AttemptResult RestoreCompleteOpLog(
     if (!metadata.ValidateReplicaIds(max_replica_id)) {
         return Invalid(ErrorCode::DESERIALIZE_FAIL);
     }
-    CopyRegistry(applier->GetSegmentRegistry(), registry);
+    if (!registry.Load(applier->GetSegmentRegistry().GetAllSegments()))
+        return Invalid();
     replay.value.max_replica_id = max_replica_id;
     replay.value.last_applied_seq = replay.value.last_included_seq;
     replay.value.last_applied_batch_id = replay.value.last_included_batch_id;

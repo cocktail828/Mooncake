@@ -1,5 +1,6 @@
 #include "ha/snapshot/batch_oplog/codec.h"
 
+#include <algorithm>
 #include <limits>
 #include <utility>
 
@@ -8,6 +9,14 @@
 namespace mooncake {
 
 namespace {
+
+// A required envelope separates member-aware artifacts from both the
+// historical vector and experimental single-identity vector layouts.
+struct RegionSnapshot {
+    uint32_t version;
+    std::vector<StandbySegmentInfo> endpoints;
+    YLT_REFL(RegionSnapshot, version, endpoints);
+};
 
 template <typename T>
 tl::expected<T, std::string> Decode(const std::vector<uint8_t>& encoded,
@@ -39,11 +48,20 @@ DecodeBatchOpLogSnapshotWeightMetadata(const std::vector<uint8_t>& encoded) {
 
 std::vector<uint8_t> EncodeBatchOpLogSnapshotSegments(
     const std::vector<StandbySegmentInfo>& segments) {
+    if (std::any_of(segments.begin(), segments.end(), [](const auto& segment) {
+            return segment.members.has_value();
+        }))
+        return Encode(RegionSnapshot{2, segments});
     return Encode(segments);
 }
 
 tl::expected<std::vector<StandbySegmentInfo>, std::string>
 DecodeBatchOpLogSnapshotSegments(const std::vector<uint8_t>& encoded) {
+    if (auto snapshot = Decode<RegionSnapshot>(encoded, "region snapshot")) {
+        if (snapshot->version != 2)
+            return tl::make_unexpected("Unknown region snapshot version");
+        return std::move(snapshot->endpoints);
+    }
     return Decode<std::vector<StandbySegmentInfo>>(encoded,
                                                    "snapshot segments");
 }
